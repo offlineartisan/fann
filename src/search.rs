@@ -1,4 +1,3 @@
-use dashmap::DashSet;
 use itertools::Itertools;
 use rand::prelude::SliceRandom;
 use rayon::prelude::*;
@@ -234,16 +233,15 @@ impl<const N: usize> ANNIndex<N> {
         query: &Vector<N>,
         n: i32,
         tree: &Node<N>,
-        candidates: &DashSet<usize>,
+        candidates: &mut Vec<usize>,
     ) -> i32 {
         // take everything in node, if still needed, take from alternate subtree
         match tree {
             Node::Leaf(box_leaf) => {
                 let leaf_values = &(box_leaf.0);
                 let num_candidates_found = min(n as usize, leaf_values.len());
-                for &val in &leaf_values[..num_candidates_found] {
-                    candidates.insert(val);
-                }
+                candidates
+                    .extend_from_slice(&leaf_values[..num_candidates_found]);
                 num_candidates_found as i32
             }
             Node::Inner(inner) => {
@@ -267,10 +265,20 @@ impl<const N: usize> ANNIndex<N> {
         query: Vector<N>,
         top_k: i32,
     ) -> Vec<(i32, f32)> {
-        let candidates = DashSet::new();
-        self.trees.par_iter().for_each(|tree| {
-            Self::tree_result(&query, top_k, tree, &candidates);
-        });
+        // Each tree has its own quota. Deduplicate across trees only
+        // after collecting their candidates, before computing distances.
+        let get_indices = |tree: &Node<N>| {
+            let mut indices = Vec::new();
+            Self::tree_result(&query, top_k, tree, &mut indices);
+            indices
+        };
+        let mut candidates: Vec<_> = if rayon::current_num_threads() == 1 {
+            self.trees.iter().flat_map(get_indices).collect()
+        } else {
+            self.trees.par_iter().flat_map_iter(get_indices).collect()
+        };
+        candidates.sort_unstable();
+        candidates.dedup();
         candidates
             .into_iter()
             .map(|idx| (idx, self.values[idx].sq_euc_dis(&query)))
@@ -574,6 +582,46 @@ mod tests {
         assert!(
             rank1_hits >= num_queries - 1,
             "low rank-1 accuracy at dim {N}: {rank1_hits}/{num_queries}"
+        );
+    }
+
+    #[test]
+    fn search_deduplicates_after_each_tree_takes_its_prefix() {
+        let index = ANNIndex {
+            trees: vec![
+                Node::Leaf(Box::new(LeafNode(vec![3, 1, 0, 2]))),
+                Node::Inner(Box::new(InnerNode {
+                    hyperplane: HyperPlane {
+                        coefficients: Vector([1.0]),
+                        constant: 0.0,
+                    },
+                    right_node: Node::Leaf(Box::new(LeafNode(vec![2]))),
+                    left_node: Node::Leaf(Box::new(LeafNode(vec![3, 1, 0]))),
+                })),
+            ],
+            ids: vec![10, 20, 30, 40],
+            values: vec![
+                Vector([0.0]),
+                Vector([3.0]),
+                Vector([2.0]),
+                Vector([1.0]),
+            ],
+        };
+        let query = Vector([0.0]);
+        assert!(index.search_approximate(query, 0).is_empty());
+        // At k=2 the trees visit [3, 1] and [2, 3]. The second tree
+        // takes 3 from its backup leaf. Neither tree reaches index 0.
+        assert_eq!(
+            index.search_approximate(query, 2),
+            vec![(40, 1.0), (30, 4.0)]
+        );
+        assert_eq!(
+            index.search_approximate(Vector([3.0]), 2),
+            vec![(20, 0.0), (30, 1.0)]
+        );
+        assert_eq!(
+            index.search_approximate(query, 5),
+            vec![(10, 0.0), (40, 1.0), (30, 4.0), (20, 9.0)]
         );
     }
 
